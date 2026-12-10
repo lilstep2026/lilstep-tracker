@@ -2379,18 +2379,22 @@ renderAdSpend=function(c){
 };
 })();
 
-    /* ================= PATCH 7 (FINAL) — RTO Tracking + Courier & AWB + COGS recovery =================
+    /* ================= PATCH 7 (FINAL + FILTERS) — RTO Tracking + Courier & AWB + COGS recovery =================
    HOW TO INSTALL
-   1. In your tracker file, find BOTH old "PATCH 7 — RTO Tracking" blocks. They sit one after the other,
-      right after PATCH 6 and right before  boot();
-   2. Delete both of them completely (everything between the end of PATCH 6's  })();  and  boot();).
-   3. Paste this whole block in that place, so the order is:  PATCH 6  →  this block  →  boot();
+   1. In your tracker file, find the existing "PATCH 7 (FINAL) — RTO Tracking" block.
+      It starts at the comment line "PATCH 7 (FINAL)" and ends with  })();  just before  boot();
+   2. Delete that whole block.
+   3. Paste this whole file in its place, so the order is:  PATCH 6  →  this block  →  boot();
 
-   What this fixes
-   - "RTO Tracking" showed twice in the sidebar because the patch was pasted twice. This is one block and
-     it also refuses to add the tab again if it already exists.
-   - When you confirm an RTO as "Received back", the product cost (COGS) is returned to your books,
-     because the item is back in stock. Damaged / lost / not-received parcels keep the COGS loss. */
+   What's new
+   - Filters on the RTO Tracking tab:
+       * Search (order ID, customer, AWB, product, courier, note)
+       * Delivery partner (courier) — lists every courier found in your RTO orders, plus "No courier info yet"
+       * Confirmation status (incl. "Pending > 5 days")
+       * Order date: All time / This month / Last month / Specific month / Custom range
+   - The summary boxes at the top and the table both follow the filters,
+     so you can see e.g. "how many RTOs did Delhivery have last month, and how many are still unconfirmed".
+   - Typing in the search box does not lose focus. */
 (function(){
 const oid=o=>String(o.orderId||o.id).replace(/^#/,'').trim().toLowerCase();
 const RTOSET=new Set(['RTO','Returned']);
@@ -2431,44 +2435,118 @@ function badgeFor(s){
   return `<span class="badge ${cls}">${s}</span>`;
 }
 
+/* ---------- filters ---------- */
+const F={q:'',status:'',courier:'',type:'all',month:'',start:'',end:''};
+const esc=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;');
+
+function inPeriod(x){
+  if(F.type==='all') return true;
+  const r=getPeriodRange(F.type,F.start,F.end,F.month);
+  if(!r.start) return true;                       // e.g. custom range not filled in yet
+  return !!x.date && x.date>=r.start && x.date<=r.end;
+}
+function applyFilters(list){
+  const t=F.q.trim().toLowerCase();
+  return list.filter(x=>{
+    if(F.status==='__overdue__'){ if(!(x.status==='Pending confirmation'&&x.days!=null&&x.days>5)) return false; }
+    else if(F.status && x.status!==F.status) return false;
+    if(F.courier==='__none__'){ if(x.courier) return false; }
+    else if(F.courier && (x.courier||'').toLowerCase()!==F.courier.toLowerCase()) return false;
+    if(!inPeriod(x)) return false;
+    if(t && ![x.orderId,x.customer,x.awb,x.products,x.courier,x.note].join(' ').toLowerCase().includes(t)) return false;
+    return true;
+  });
+}
+function filtersActive(){ return !!(F.q||F.status||F.courier||F.type!=='all'); }
+
 function renderRto(c){
-  const list=rows();
-  const pending=list.filter(x=>x.status==='Pending confirmation');
-  const notRec=list.filter(x=>x.status==='Not received — follow up');
-  const lost=list.filter(x=>x.status==='Lost / written off'||x.status==='Received back — damaged');
-  const received=list.filter(x=>x.status==='Received back');
-  const overdue=pending.filter(x=>x.days!=null&&x.days>5);
+  const all=rows();
+  /* delivery partners found in the data (case-insensitive unique) */
+  const cmap=new Map(); all.forEach(x=>{ if(x.courier&&!cmap.has(x.courier.toLowerCase())) cmap.set(x.courier.toLowerCase(),x.courier); });
+  const couriers=[...cmap.values()].sort((a,b)=>a.localeCompare(b));
+  const hasNoCourier=all.some(x=>!x.courier);
+  if(F.courier && F.courier!=='__none__' && !cmap.has(F.courier.toLowerCase())) F.courier='';   // stale selection
+  const months=[...new Set(all.map(x=>monthOf(x.date)).filter(Boolean))].sort((a,b)=>monthKey(b)-monthKey(a));
+  if(F.type==='month'&&!F.month) F.month=months[0]||'';
+  const opt=(v,l,cur)=>`<option value="${esc(v)}" ${cur===v?'selected':''}>${esc(l)}</option>`;
+
   c.innerHTML=`
     <div class="section-head"><div><h2>RTO Tracking</h2><p>Every order the courier marks RTO or Returned lands here automatically. Confirm whether the package has actually come back. <b>Received back</b> returns the product cost (COGS) to your books; damaged, lost or not-received parcels keep the COGS loss. Courier freight and gateway fees are real money spent, so they stay as a cost either way.</p></div></div>
-    <div class="grid-kpi">
-      <div class="kpi"><div class="lbl">Total RTO orders</div><div class="val">${list.length}</div></div>
-      <div class="kpi ${pending.length?'neg':''}"><div class="lbl">Pending confirmation</div><div class="val">${pending.length}</div><div class="sub">${overdue.length} over 5 days</div></div>
-      <div class="kpi ${notRec.length?'neg':''}"><div class="lbl">Not received yet</div><div class="val">${notRec.length}</div></div>
-      <div class="kpi pos"><div class="lbl">Received back (resellable)</div><div class="val">${received.length}</div></div>
-      <div class="kpi"><div class="lbl">Lost / damaged</div><div class="val">${lost.length}</div></div>
+    <div class="card" style="margin-bottom:16px;">
+      <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(190px,1fr));align-items:end;">
+        <div class="field"><label>Search</label><input type="text" id="rf_q" placeholder="Order, customer, AWB, product…" value="${esc(F.q)}" style="font-family:var(--font-body);"></div>
+        <div class="field"><label>Delivery partner</label><select id="rf_courier" style="font-family:var(--font-body);">
+          ${opt('','All delivery partners',F.courier)}
+          ${couriers.map(n=>opt(n,n,F.courier)).join('')}
+          ${hasNoCourier?opt('__none__','No courier info yet',F.courier):''}
+        </select></div>
+        <div class="field"><label>Confirmation status</label><select id="rf_status" style="font-family:var(--font-body);">
+          ${opt('','All statuses',F.status)}
+          ${opt('__overdue__','Pending more than 5 days',F.status)}
+          ${STATUSES.map(s=>opt(s,s,F.status)).join('')}
+        </select></div>
+        <div class="field"><label>Order date</label><select id="rf_type" style="font-family:var(--font-body);">
+          ${opt('all','All time',F.type)}${opt('thisMonth','This month',F.type)}${opt('lastMonth','Last month',F.type)}${opt('month','Specific month',F.type)}${opt('custom','Custom date range',F.type)}
+        </select></div>
+        ${F.type==='month'?`<div class="field"><label>Month</label><select id="rf_month" style="font-family:var(--font-body);">${months.map(m=>opt(m,m,F.month)).join('')}</select></div>`:''}
+        ${F.type==='custom'?`<div class="field"><label>From</label><input type="date" id="rf_start" value="${esc(F.start)}"></div><div class="field"><label>To</label><input type="date" id="rf_end" value="${esc(F.end)}"></div>`:''}
+        <div class="field"><button class="btn" id="rf_clear">Clear filters</button></div>
+      </div>
+      <div class="hint" id="rf_hint"></div>
     </div>
-    ${overdue.length?`<div class="callout"><b>${overdue.length} RTO order(s)</b> have been pending confirmation for more than 5 days — worth chasing the courier: ${overdue.slice(0,10).map(x=>x.orderId+(x.awb?' (AWB '+x.awb+')':'')).join(', ')}${overdue.length>10?' …':''}</div>`:''}
-    <div class="table-wrap"><table>
-      <thead><tr><th>RTO flagged</th><th>Order ID</th><th>Customer</th><th>Delivery company</th><th>AWB number</th><th>Product(s)</th><th class="num">Qty</th><th class="num">Days pending</th><th>Confirmation status</th><th>Received date</th><th>Note</th><th class="num">Gross Profit</th><th></th></tr></thead>
-      <tbody>
-        ${list.length? list.map(x=>`
-          <tr>
-            <td>${x.flaggedAt?new Date(x.flaggedAt).toLocaleDateString('en-IN'):'—'}</td>
-            <td>${x.orderId}</td><td>${x.customer||'—'}</td>
-            <td>${x.courier||'—'}</td>
-            <td style="font-family:var(--font-mono);">${x.awb||'—'}</td>
-            <td>${x.products}</td><td class="num">${x.qty}</td>
-            <td class="num">${x.days==null?'—':x.days}</td>
-            <td>${badgeFor(x.status)}</td>
-            <td>${x.receivedDate||'—'}</td>
-            <td style="white-space:normal;max-width:220px;">${x.note||''}</td>
-            <td class="num" style="color:${x.grossProfit>=0?'var(--sage)':'var(--rose)'};font-weight:600;">${fmt(x.grossProfit)}</td>
-            <td><button class="btn small" data-rto="${x.k}">Update</button></td>
-          </tr>`).join('') : `<tr><td colspan="13" class="empty">No RTO or Returned orders right now.</td></tr>`}
-      </tbody>
-    </table></div>
+    <div id="rto_body"></div>
   `;
-  c.querySelectorAll('[data-rto]').forEach(b=>b.addEventListener('click',()=>rtoModal(b.dataset.rto)));
+
+  const body=c.querySelector('#rto_body');
+  function paint(){
+    const list=applyFilters(all);
+    const pending=list.filter(x=>x.status==='Pending confirmation');
+    const notRec=list.filter(x=>x.status==='Not received — follow up');
+    const lost=list.filter(x=>x.status==='Lost / written off'||x.status==='Received back — damaged');
+    const received=list.filter(x=>x.status==='Received back');
+    const overdue=pending.filter(x=>x.days!=null&&x.days>5);
+    c.querySelector('#rf_hint').innerHTML=`Showing <b>${list.length}</b> of <b>${all.length}</b> RTO orders${filtersActive()?' (filtered)':''}.`;
+    body.innerHTML=`
+      <div class="grid-kpi">
+        <div class="kpi"><div class="lbl">Total RTO orders</div><div class="val">${list.length}</div></div>
+        <div class="kpi ${pending.length?'neg':''}"><div class="lbl">Pending confirmation</div><div class="val">${pending.length}</div><div class="sub">${overdue.length} over 5 days</div></div>
+        <div class="kpi ${notRec.length?'neg':''}"><div class="lbl">Not received yet</div><div class="val">${notRec.length}</div></div>
+        <div class="kpi pos"><div class="lbl">Received back (resellable)</div><div class="val">${received.length}</div></div>
+        <div class="kpi"><div class="lbl">Lost / damaged</div><div class="val">${lost.length}</div></div>
+      </div>
+      ${overdue.length?`<div class="callout"><b>${overdue.length} RTO order(s)</b> have been pending confirmation for more than 5 days — worth chasing the courier: ${overdue.slice(0,10).map(x=>x.orderId+(x.awb?' (AWB '+x.awb+')':'')).join(', ')}${overdue.length>10?' …':''}</div>`:''}
+      <div class="table-wrap"><table>
+        <thead><tr><th>RTO flagged</th><th>Order ID</th><th>Customer</th><th>Delivery company</th><th>AWB number</th><th>Product(s)</th><th class="num">Qty</th><th class="num">Days pending</th><th>Confirmation status</th><th>Received date</th><th>Note</th><th class="num">Gross Profit</th><th></th></tr></thead>
+        <tbody>
+          ${list.length? list.map(x=>`
+            <tr>
+              <td>${x.flaggedAt?new Date(x.flaggedAt).toLocaleDateString('en-IN'):'—'}</td>
+              <td>${x.orderId}</td><td>${x.customer||'—'}</td>
+              <td>${x.courier||'—'}</td>
+              <td style="font-family:var(--font-mono);">${x.awb||'—'}</td>
+              <td>${x.products}</td><td class="num">${x.qty}</td>
+              <td class="num">${x.days==null?'—':x.days}</td>
+              <td>${badgeFor(x.status)}</td>
+              <td>${x.receivedDate||'—'}</td>
+              <td style="white-space:normal;max-width:220px;">${x.note||''}</td>
+              <td class="num" style="color:${x.grossProfit>=0?'var(--sage)':'var(--rose)'};font-weight:600;">${fmt(x.grossProfit)}</td>
+              <td><button class="btn small" data-rto="${x.k}">Update</button></td>
+            </tr>`).join('') : `<tr><td colspan="13" class="empty">${all.length?'No RTO orders match these filters.':'No RTO or Returned orders right now.'}</td></tr>`}
+        </tbody>
+      </table></div>`;
+    body.querySelectorAll('[data-rto]').forEach(b=>b.addEventListener('click',()=>rtoModal(b.dataset.rto)));
+  }
+  paint();
+
+  const on=(id,ev,fn)=>{const e=c.querySelector('#'+id); if(e) e.addEventListener(ev,fn);};
+  on('rf_q','input',e=>{F.q=e.target.value; paint();});                       // no re-render → typing keeps focus
+  on('rf_courier','change',e=>{F.courier=e.target.value; paint();});
+  on('rf_status','change',e=>{F.status=e.target.value; paint();});
+  on('rf_type','change',e=>{F.type=e.target.value; renderRto(c);});           // re-render: month / date fields appear or hide
+  on('rf_month','change',e=>{F.month=e.target.value; paint();});
+  on('rf_start','change',e=>{F.start=e.target.value; paint();});
+  on('rf_end','change',e=>{F.end=e.target.value; paint();});
+  on('rf_clear','click',()=>{Object.assign(F,{q:'',status:'',courier:'',type:'all',month:'',start:'',end:''}); renderRto(c);});
 }
 
 function rtoModal(k){
