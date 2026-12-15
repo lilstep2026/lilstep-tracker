@@ -2610,7 +2610,7 @@ renderAll=function(){
 
    1. Prepaid Profit Collected  = profit of ALL prepaid orders, whatever their delivery status
    2. COD Profit Collected      = profit of COD orders that were Delivered successfully
-   3. Real Profit               = (1) + (2)
+   3. Real Profit               = (1) + (2) − that day's ad spend
    4. COD Profit Pending        = profit of COD orders still Unfulfilled / In Transit
 
    Everything is live: change an order's status and the numbers move on their own
@@ -2638,10 +2638,10 @@ function split(start,end){
 
 const _dap = dailyAdPerformanceRows;
 dailyAdPerformanceRows = function(){
-  return _dap().map(r=>({...r, ...split(r.date,r.date)}));
+  return _dap().map(r=>{ const x=split(r.date,r.date); return {...r, ...x, realProfit:x.realProfit-(r.adSpendTotal||0)}; });
 };
 const _cas = computeAdSummary;
-computeAdSummary = function(s,e){ return {..._cas(s,e), ...split(s,e)}; };
+computeAdSummary = function(s,e){ const r=_cas(s,e), x=split(s,e); return {...r, ...x, realProfit:x.realProfit-(r.adSpendTotal||0)}; };
 
 const col = v => v>=0 ? 'var(--sage)' : 'var(--rose)';
 const DIV = 'border-left:2px solid var(--clay);';
@@ -2658,7 +2658,7 @@ renderAdSpend = function(c){
     kpis.insertAdjacentHTML('beforeend',
       `<div class="kpi"><div class="lbl">Prepaid profit collected</div><div class="val" style="color:${col(s.prepaidCollected)}">${fmt(s.prepaidCollected)}</div><div class="sub">all prepaid orders</div></div>
        <div class="kpi"><div class="lbl">COD profit collected</div><div class="val" style="color:${col(s.codCollected)}">${fmt(s.codCollected)}</div><div class="sub">COD delivered successfully</div></div>
-       <div class="kpi ${s.realProfit>=0?'pos':'neg'}"><div class="lbl">Real profit</div><div class="val">${fmt(s.realProfit)}</div><div class="sub">prepaid + COD collected</div></div>
+       <div class="kpi ${s.realProfit>=0?'pos':'neg'}"><div class="lbl">Real profit</div><div class="val">${fmt(s.realProfit)}</div><div class="sub">prepaid + COD collected − ad spend</div></div>
        <div class="kpi"><div class="lbl">COD profit pending</div><div class="val" style="color:var(--ochre)">${fmt(s.codPending)}</div><div class="sub">COD still to be collected</div></div>`);
   }
 
