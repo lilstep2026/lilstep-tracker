@@ -2605,49 +2605,46 @@ renderAll=function(){
   const c=document.getElementById('content'); c.innerHTML=''; renderRto(c);
 };
 })();
-/* ================= PATCH 8 — Ad Spend: "Prepaid profit confirmed" + "COD profit to come" =================
-   Adds two columns to the Day-by-day performance table (and two boxes in the Summary) on the Ad Spend tab.
+/* ================= PATCH 8 (v2) — Ad Spend: collected / real / pending profit columns =================
+   Adds a divider after "Final Profit" in the Day-by-day table, then four new columns:
 
-   Prepaid profit confirmed = gross profit of PREPAID orders whose result is final (Delivered, RTO or Returned).
-   COD profit to come       = gross profit of COD orders still Unfulfilled or In Transit (not yet delivered).
+   1. Prepaid Profit Collected  = profit of ALL prepaid orders, whatever their delivery status
+   2. COD Profit Collected      = profit of COD orders that were Delivered successfully
+   3. Real Profit               = (1) + (2)
+   4. COD Profit Pending        = profit of COD orders still Unfulfilled / In Transit
 
-   Both are calculated live from order status. When you change an order's status (manually, bulk action,
-   Shopify import or Delivery Partner sync), the numbers move automatically:
-     COD In Transit -> Delivered  : leaves "COD profit to come" (it is now part of your real profit)
-     COD In Transit -> RTO        : leaves "to come" (becomes the RTO loss/advance in gross profit)
-     Prepaid Unfulfilled -> Delivered : joins "Prepaid profit confirmed"
+   Everything is live: change an order's status and the numbers move on their own
+   (e.g. COD In Transit -> Delivered moves its profit from column 4 into columns 2 and 3).
 
-   INSTALL: paste this whole block after PATCH 7 and before  boot();
+   INSTALL: if you pasted the earlier PATCH 8, delete it first. Paste this block after PATCH 7, before  boot();
 */
 (function(){
-const FINAL = ['Delivered','RTO','Returned'];
-const OPEN  = ['Unfulfilled','In Transit'];
+const OPEN = ['Unfulfilled','In Transit'];
 
 function split(start,end){
   const inR = d => !start || (d && d>=start && d<=end);
-  let cod=0, prepaid=0;
+  let prepaid=0, codDone=0, codPending=0;
   state.orders.forEach(o=>{
     if(!inR(o.date)) return;
-    const c = computeOrder(o);
-    if(o.paymentMode==='COD' && OPEN.includes(o.status)) cod += c.grossProfit;
-    else if(o.paymentMode==='Prepaid' && FINAL.includes(o.status)) prepaid += c.grossProfit;
+    const gp = computeOrder(o).grossProfit;
+    if(o.paymentMode==='Prepaid'){ if(o.status!=='Cancelled') prepaid += gp; }
+    else if(o.paymentMode==='COD'){
+      if(o.status==='Delivered') codDone += gp;
+      else if(OPEN.includes(o.status)) codPending += gp;
+    }
   });
-  return {codToCome:cod, prepaidConfirmed:prepaid};
+  return {prepaidCollected:prepaid, codCollected:codDone, realProfit:prepaid+codDone, codPending};
 }
 
-/* per-day rows */
 const _dap = dailyAdPerformanceRows;
 dailyAdPerformanceRows = function(){
   return _dap().map(r=>({...r, ...split(r.date,r.date)}));
 };
-
-/* summary for the selected period */
 const _cas = computeAdSummary;
-computeAdSummary = function(s,e){
-  return {..._cas(s,e), ...split(s,e)};
-};
+computeAdSummary = function(s,e){ return {..._cas(s,e), ...split(s,e)}; };
 
 const col = v => v>=0 ? 'var(--sage)' : 'var(--rose)';
+const DIV = 'border-left:2px solid var(--clay);';
 
 const _rad = renderAdSpend;
 renderAdSpend = function(c){
@@ -2659,22 +2656,29 @@ renderAdSpend = function(c){
   const kpis = c.querySelector('.card .grid-kpi');
   if(kpis){
     kpis.insertAdjacentHTML('beforeend',
-      `<div class="kpi"><div class="lbl">Prepaid profit confirmed</div><div class="val" style="color:${col(s.prepaidConfirmed)}">${fmt(s.prepaidConfirmed)}</div><div class="sub">prepaid, delivered / RTO</div></div>
-       <div class="kpi"><div class="lbl">COD profit to come</div><div class="val" style="color:var(--ochre)">${fmt(s.codToCome)}</div><div class="sub">COD still in transit / unfulfilled</div></div>`);
+      `<div class="kpi"><div class="lbl">Prepaid profit collected</div><div class="val" style="color:${col(s.prepaidCollected)}">${fmt(s.prepaidCollected)}</div><div class="sub">all prepaid orders</div></div>
+       <div class="kpi"><div class="lbl">COD profit collected</div><div class="val" style="color:${col(s.codCollected)}">${fmt(s.codCollected)}</div><div class="sub">COD delivered successfully</div></div>
+       <div class="kpi ${s.realProfit>=0?'pos':'neg'}"><div class="lbl">Real profit</div><div class="val">${fmt(s.realProfit)}</div><div class="sub">prepaid + COD collected</div></div>
+       <div class="kpi"><div class="lbl">COD profit pending</div><div class="val" style="color:var(--ochre)">${fmt(s.codPending)}</div><div class="sub">COD still to be collected</div></div>`);
   }
 
   /* Day-by-day table */
-  const table = [...c.querySelectorAll('table')].find(t=>/Final Profit/.test(t.querySelector('thead')?.textContent||'') && /Cost\/Purchase/.test(t.querySelector('thead').textContent));
+  const table = [...c.querySelectorAll('table')].find(t=>{
+    const h=t.querySelector('thead')?.textContent||''; return /Final Profit/.test(h)&&/Cost\/Purchase/.test(h);
+  });
   if(!table) return;
   const days = dailyAdPerformanceRows();
   const trs = [...table.querySelectorAll('tbody tr')];
   if(!days.length || trs.length!==days.length) return;
-  table.querySelector('thead tr').insertAdjacentHTML('beforeend','<th class="num">Prepaid Profit Confirmed</th><th class="num">COD Profit To Come</th>');
+  table.querySelector('thead tr').insertAdjacentHTML('beforeend',
+    `<th class="num" style="${DIV}">Prepaid Profit Collected</th><th class="num">COD Profit Collected</th><th class="num">Real Profit</th><th class="num">COD Profit Pending</th>`);
   trs.forEach((tr,i)=>{
     const d = days[i];
     tr.insertAdjacentHTML('beforeend',
-      `<td class="num" style="color:${col(d.prepaidConfirmed)};font-weight:600;">${fmt(d.prepaidConfirmed)}</td>
-       <td class="num" style="color:var(--ochre);font-weight:600;">${fmt(d.codToCome)}</td>`);
+      `<td class="num" style="${DIV}color:${col(d.prepaidCollected)};">${fmt(d.prepaidCollected)}</td>
+       <td class="num" style="color:${col(d.codCollected)};">${fmt(d.codCollected)}</td>
+       <td class="num" style="color:${col(d.realProfit)};font-weight:700;">${fmt(d.realProfit)}</td>
+       <td class="num" style="color:var(--ochre);">${fmt(d.codPending)}</td>`);
   });
 };
 })();
