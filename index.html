@@ -2605,7 +2605,80 @@ renderAll=function(){
   const c=document.getElementById('content'); c.innerHTML=''; renderRto(c);
 };
 })();
+/* ================= PATCH 8 — Ad Spend: "Prepaid profit confirmed" + "COD profit to come" =================
+   Adds two columns to the Day-by-day performance table (and two boxes in the Summary) on the Ad Spend tab.
 
+   Prepaid profit confirmed = gross profit of PREPAID orders whose result is final (Delivered, RTO or Returned).
+   COD profit to come       = gross profit of COD orders still Unfulfilled or In Transit (not yet delivered).
+
+   Both are calculated live from order status. When you change an order's status (manually, bulk action,
+   Shopify import or Delivery Partner sync), the numbers move automatically:
+     COD In Transit -> Delivered  : leaves "COD profit to come" (it is now part of your real profit)
+     COD In Transit -> RTO        : leaves "to come" (becomes the RTO loss/advance in gross profit)
+     Prepaid Unfulfilled -> Delivered : joins "Prepaid profit confirmed"
+
+   INSTALL: paste this whole block after PATCH 7 and before  boot();
+*/
+(function(){
+const FINAL = ['Delivered','RTO','Returned'];
+const OPEN  = ['Unfulfilled','In Transit'];
+
+function split(start,end){
+  const inR = d => !start || (d && d>=start && d<=end);
+  let cod=0, prepaid=0;
+  state.orders.forEach(o=>{
+    if(!inR(o.date)) return;
+    const c = computeOrder(o);
+    if(o.paymentMode==='COD' && OPEN.includes(o.status)) cod += c.grossProfit;
+    else if(o.paymentMode==='Prepaid' && FINAL.includes(o.status)) prepaid += c.grossProfit;
+  });
+  return {codToCome:cod, prepaidConfirmed:prepaid};
+}
+
+/* per-day rows */
+const _dap = dailyAdPerformanceRows;
+dailyAdPerformanceRows = function(){
+  return _dap().map(r=>({...r, ...split(r.date,r.date)}));
+};
+
+/* summary for the selected period */
+const _cas = computeAdSummary;
+computeAdSummary = function(s,e){
+  return {..._cas(s,e), ...split(s,e)};
+};
+
+const col = v => v>=0 ? 'var(--sage)' : 'var(--rose)';
+
+const _rad = renderAdSpend;
+renderAdSpend = function(c){
+  _rad(c);
+
+  /* Summary boxes */
+  const range = getAdPeriodRange(adSpendFilterType);
+  const s = computeAdSummary(range.start, range.end);
+  const kpis = c.querySelector('.card .grid-kpi');
+  if(kpis){
+    kpis.insertAdjacentHTML('beforeend',
+      `<div class="kpi"><div class="lbl">Prepaid profit confirmed</div><div class="val" style="color:${col(s.prepaidConfirmed)}">${fmt(s.prepaidConfirmed)}</div><div class="sub">prepaid, delivered / RTO</div></div>
+       <div class="kpi"><div class="lbl">COD profit to come</div><div class="val" style="color:var(--ochre)">${fmt(s.codToCome)}</div><div class="sub">COD still in transit / unfulfilled</div></div>`);
+  }
+
+  /* Day-by-day table */
+  const table = [...c.querySelectorAll('table')].find(t=>/Final Profit/.test(t.querySelector('thead')?.textContent||'') && /Cost\/Purchase/.test(t.querySelector('thead').textContent));
+  if(!table) return;
+  const days = dailyAdPerformanceRows();
+  const trs = [...table.querySelectorAll('tbody tr')];
+  if(!days.length || trs.length!==days.length) return;
+  table.querySelector('thead tr').insertAdjacentHTML('beforeend','<th class="num">Prepaid Profit Confirmed</th><th class="num">COD Profit To Come</th>');
+  trs.forEach((tr,i)=>{
+    const d = days[i];
+    tr.insertAdjacentHTML('beforeend',
+      `<td class="num" style="color:${col(d.prepaidConfirmed)};font-weight:600;">${fmt(d.prepaidConfirmed)}</td>
+       <td class="num" style="color:var(--ochre);font-weight:600;">${fmt(d.codToCome)}</td>`);
+  });
+};
+})();
+  
   boot();
 </script>
 </body>
