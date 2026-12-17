@@ -2801,6 +2801,50 @@ renderAll = function(){
   const c=document.getElementById('content'); c.innerHTML=''; renderCodTab(c);
 };
 })(); 
+  /* ================= PATCH 10 — Shopify import: Pure COD = no advance, Partial COD = real advance =================
+   Before: any order that wasn't "paid" or "partially_paid" in Shopify (i.e. pending = pure COD)
+           was given your default Rs 100 advance.
+   Now:
+      Financial Status "paid"                      -> Prepaid                       (unchanged)
+      "partially_paid" + Outstanding Balance       -> Partial COD, advance = Total - Outstanding (the amount actually paid)
+      "partially_paid" but no Outstanding Balance  -> Partial COD, default advance (Rs 100)     (unchanged)
+      "pending" / anything else                    -> PURE COD, advance = 0
+      "refunded" / "voided"                        -> unchanged (advance 0)
+
+   Orders already in the tracker are skipped on re-import, so existing orders are NOT changed.
+   To fix an old pure-COD order that shows Rs 100: open it (pencil) and set Advance to 0.
+
+   INSTALL: paste this whole block after PATCH 9 and before  boot();
+*/
+(function(){
+const KEEP = ['paid','partially_paid','refunded','voided'];
+
+/* pure function: rewrite "pending" rows so the original importer sees them as having nothing paid */
+function markPureCod(rows){
+  rows.forEach(r=>{
+    const fs = (r['Financial Status']||'').trim().toLowerCase();
+    if(!fs || KEEP.includes(fs)) return;              // continuation rows / already handled
+    r['Financial Status'] = 'partially_paid';          // importer then computes advance = Total - Outstanding
+    r['Outstanding Balance'] = String(Number(r['Total'])||Number(r['Subtotal'])||0);   // = whole order unpaid -> advance 0
+  });
+  return rows;
+}
+
+const _imp = importShopifyOrders;
+importShopifyOrders = function(csvText){
+  ensureCsvLib(()=>{
+    let text = csvText;
+    try{
+      const p = Papa.parse(csvText,{header:true,skipEmptyLines:true});
+      if(p && p.data && p.data.length && ('Name' in p.data[0])){
+        markPureCod(p.data);
+        text = Papa.unparse(p.data,{columns:p.meta.fields});
+      }
+    }catch(e){ text = csvText; }                       // if anything goes wrong, import exactly as before
+    _imp(text);
+  });
+};
+})();
   boot();
 </script>
 </body>
