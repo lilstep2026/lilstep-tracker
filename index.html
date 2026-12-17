@@ -2682,7 +2682,125 @@ renderAdSpend = function(c){
   });
 };
 })();
-  
+ /* ================= PATCH 9 — COD Orders tab: Pure COD + Partial COD together, with filters =================
+   The old "Partial COD Orders" tab is replaced by one tab that lists EVERY open COD order
+   (status Unfulfilled or In Transit), whatever the advance:
+      Pure COD    = advance 0         (customer pays everything on delivery)
+      Partial COD = advance above 0   (e.g. the Rs 100 shipping advance)
+   A new "Type" column tells them apart.
+
+   Filters (all combine, results and totals update as you type):
+      search (order ID, customer, product, AWB) · COD type · status · courier · date from / to · sort
+
+   Orders drop off the list automatically once marked Delivered / Cancelled / RTO / Returned,
+   including by a Delivery Partner sync.
+
+   INSTALL: paste this whole block after PATCH 8 and before  boot();
+*/
+(function(){
+const OPEN = ['unfulfilled','in transit'];
+const key = o => String(o.orderId||'').replace(/^#/,'').trim().toLowerCase();
+const F = {q:'', type:'all', status:'all', courier:'all', from:'', to:'', sort:'new'};
+
+/* every order that still has money to collect on delivery */
+function openCod(){
+  return state.orders.map(computeOrder).filter(o=>
+    String(o.paymentMode||'').trim().toLowerCase()!=='prepaid' &&
+    OPEN.includes(String(o.status||'').trim().toLowerCase()));
+}
+const isPure = o => !(Number(o.advance)>0);
+const courierOf = o => (((state.courier&&state.courier.byOrder)||{})[key(o)]||{});
+
+function filtered(all){
+  const q = F.q.trim().toLowerCase();
+  let r = all.filter(o=>{
+    const x = courierOf(o);
+    if(F.type==='pure'    && !isPure(o)) return false;
+    if(F.type==='partial' &&  isPure(o)) return false;
+    if(F.status!=='all' && String(o.status).toLowerCase()!==F.status) return false;
+    if(F.courier!=='all' && (x.tpl||'—')!==F.courier) return false;
+    if(F.from && (!o.date || o.date<F.from)) return false;
+    if(F.to   && (!o.date || o.date>F.to))   return false;
+    if(q){
+      const hay = [o.orderId,o.customer,o.productName,x.awb,x.tpl].join(' ').toLowerCase();
+      if(!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  const by = {
+    new:  (a,b)=>a.date<b.date?1:-1,
+    old:  (a,b)=>a.date<b.date?-1:1,
+    bal:  (a,b)=>b.balanceDue-a.balanceDue,
+    prof: (a,b)=>b.grossProfit-a.grossProfit
+  }[F.sort]||((a,b)=>0);
+  return r.sort(by);
+}
+
+function renderCodTab(c){
+  const all = openCod();
+  const couriers = [...new Set(all.map(o=>courierOf(o).tpl||'—'))].sort();
+  const opt = (v,l,cur) => `<option value="${v}" ${cur===v?'selected':''}>${l}</option>`;
+  c.innerHTML = `
+    <div class="section-head"><div><h2>COD Orders — Pure &amp; Partial</h2>
+      <p>Every COD order still Unfulfilled or In Transit. <b>Pure COD</b> = no advance, <b>Partial COD</b> = advance collected. They drop off automatically once Delivered, Cancelled, RTO or Returned.</p></div></div>
+    <div class="grid-kpi" id="cod_kpis"></div>
+    <div id="bk_bar" style="position:static;display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 14px;margin:12px 0;">
+      <input type="text" id="cf_q" placeholder="Search order ID, customer, product, AWB…" value="${F.q.replace(/"/g,'&quot;')}" style="min-width:230px;flex:1;">
+      <select id="cf_type">${opt('all','All COD',F.type)}${opt('pure','Pure COD (no advance)',F.type)}${opt('partial','Partial COD (advance paid)',F.type)}</select>
+      <select id="cf_status">${opt('all','All status',F.status)}${opt('unfulfilled','Unfulfilled',F.status)}${opt('in transit','In Transit',F.status)}</select>
+      <select id="cf_courier">${opt('all','All couriers',F.courier)}${couriers.map(t=>opt(t,t,F.courier)).join('')}</select>
+      <label style="font-size:12px;color:var(--ink-soft)">From <input type="date" id="cf_from" value="${F.from}"></label>
+      <label style="font-size:12px;color:var(--ink-soft)">To <input type="date" id="cf_to" value="${F.to}"></label>
+      <select id="cf_sort">${opt('new','Newest first',F.sort)}${opt('old','Oldest first',F.sort)}${opt('bal','Highest balance due',F.sort)}${opt('prof','Highest profit',F.sort)}</select>
+      <button class="btn ghost" id="cf_clear">Clear filters</button>
+    </div>
+    <div class="table-wrap"><table><thead><tr><th>Date</th><th>Order ID</th><th>Type</th><th>Customer</th><th>Product</th><th class="num">Qty</th><th class="num">Net Revenue</th><th class="num">Advance</th><th class="num">Balance Due</th><th>Courier</th><th>AWB</th><th class="num">Freight</th><th>Status</th><th class="num">Gross Profit</th><th></th></tr></thead><tbody id="cod_body"></tbody></table></div>`;
+
+  const draw = () => {
+    const rows = filtered(all);
+    const pure = rows.filter(isPure), part = rows.filter(o=>!isPure(o));
+    const inTr = rows.filter(o=>String(o.status).toLowerCase()==='in transit').length;
+    c.querySelector('#cod_kpis').innerHTML = `
+      <div class="kpi"><div class="lbl">Open COD orders</div><div class="val">${rows.length}</div><div class="sub">${inTr} in transit · ${rows.length-inTr} unfulfilled${rows.length!==all.length?` · filtered from ${all.length}`:''}</div></div>
+      <div class="kpi"><div class="lbl">Pure COD</div><div class="val">${pure.length}</div><div class="sub">${fmt(sum(pure.map(o=>o.balanceDue)))} to collect</div></div>
+      <div class="kpi"><div class="lbl">Partial COD</div><div class="val">${part.length}</div><div class="sub">${fmt(sum(part.map(o=>o.balanceDue)))} to collect</div></div>
+      <div class="kpi"><div class="lbl">COD balance to collect</div><div class="val">${fmt(sum(rows.map(o=>o.balanceDue)))}</div></div>
+      <div class="kpi"><div class="lbl">Advance already received</div><div class="val">${fmt(sum(rows.map(o=>o.advance)))}</div></div>
+      <div class="kpi"><div class="lbl">Profit pending</div><div class="val" style="color:var(--ochre)">${fmt(sum(rows.map(o=>o.grossProfit)))}</div></div>`;
+    c.querySelector('#cod_body').innerHTML = rows.length ? rows.map(o=>{
+      const x = courierOf(o), pu = isPure(o);
+      return `<tr><td>${o.date||'—'}</td><td>${o.orderId}</td>
+        <td><span class="badge ${pu?'needs':'watch'}">${pu?'Pure COD':'Partial COD'}</span></td>
+        <td>${o.customer||'—'}</td><td>${o.productName}</td><td class="num">${o.qty}</td><td class="num">${fmt(o.netRevenue)}</td>
+        <td class="num">${fmt(o.advance)}</td><td class="num">${fmt(o.balanceDue)}</td><td>${x.tpl||'—'}</td><td>${x.awb||'—'}</td>
+        <td class="num">${fmt(o.courierEff)}</td><td>${statusBadge(o.status)}</td>
+        <td class="num" style="color:${gpColor(o)};font-weight:600;">${fmt(o.grossProfit)}</td>
+        <td><div class="row-actions"><button class="icon-btn" data-edit="${o.id}" title="Edit">${iconPencil()}</button><button class="icon-btn" data-del="${o.id}" title="Delete">${iconTrash()}</button></div></td></tr>`;
+    }).join('') : `<tr><td colspan="15" class="empty">No COD orders match these filters.</td></tr>`;
+    c.querySelectorAll('#cod_body [data-edit]').forEach(b=>b.addEventListener('click',()=>orderModal(b.dataset.edit)));
+    c.querySelectorAll('#cod_body [data-del]').forEach(b=>b.addEventListener('click',()=>{
+      if(confirm('Delete this order?')){state.orders=state.orders.filter(o=>o.id!==b.dataset.del); toast('Order deleted'); renderAll();}}));
+  };
+
+  const bind = (id,k) => { const el=c.querySelector(id); const ev=el.tagName==='INPUT'&&el.type==='text'?'input':'change';
+    el.addEventListener(ev,()=>{F[k]=el.value; draw();}); };
+  bind('#cf_q','q'); bind('#cf_type','type'); bind('#cf_status','status'); bind('#cf_courier','courier');
+  bind('#cf_from','from'); bind('#cf_to','to'); bind('#cf_sort','sort');
+  c.querySelector('#cf_clear').addEventListener('click',()=>{Object.assign(F,{q:'',type:'all',status:'all',courier:'all',from:'',to:'',sort:'new'}); renderCodTab(c);});
+  draw();
+}
+
+/* rename the menu entry */
+const t = TABS.find(x=>x.key==='partial'); if(t) t.label='COD Orders (Pure + Partial)';
+
+/* take over the tab (sits outside Patch 2's version, so this one wins) */
+const _ra9 = renderAll;
+renderAll = function(){
+  if(activeTab!=='partial') return _ra9();
+  persist(); renderNav(); document.getElementById('topTitle').textContent='COD Orders — Pure & Partial'; animateBalance();
+  const c=document.getElementById('content'); c.innerHTML=''; renderCodTab(c);
+};
+})(); 
   boot();
 </script>
 </body>
