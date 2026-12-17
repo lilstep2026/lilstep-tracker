@@ -2801,48 +2801,107 @@ renderAll = function(){
   const c=document.getElementById('content'); c.innerHTML=''; renderCodTab(c);
 };
 })(); 
-  /* ================= PATCH 10 — Shopify import: Pure COD = no advance, Partial COD = real advance =================
-   Before: any order that wasn't "paid" or "partially_paid" in Shopify (i.e. pending = pure COD)
-           was given your default Rs 100 advance.
-   Now:
-      Financial Status "paid"                      -> Prepaid                       (unchanged)
-      "partially_paid" + Outstanding Balance       -> Partial COD, advance = Total - Outstanding (the amount actually paid)
-      "partially_paid" but no Outstanding Balance  -> Partial COD, default advance (Rs 100)     (unchanged)
-      "pending" / anything else                    -> PURE COD, advance = 0
-      "refunded" / "voided"                        -> unchanged (advance 0)
+ /* ================= PATCH 10 (v2) — Pure COD = no advance, Partial COD = real advance =================
+   Rule (from the Shopify CSV):
+      Financial Status "paid"                               -> Prepaid                     (unchanged)
+      anything with money already paid (Outstanding < Total) -> Partial COD, advance = Total - Outstanding
+      "partially_paid" with no Outstanding column            -> Partial COD, default Rs 100
+      "pending" / anything else with nothing paid            -> PURE COD, advance 0
 
-   Orders already in the tracker are skipped on re-import, so existing orders are NOT changed.
-   To fix an old pure-COD order that shows Rs 100: open it (pencil) and set Advance to 0.
+   A) NEW imports: after the normal import, every newly added pure-COD order is set to advance 0.
+      The import-complete box also says how many were Pure COD / Partial COD, and which Financial Status values it saw.
+   B) ORDERS ALREADY IN THE TRACKER (the ones still showing Rs 100): open the COD Orders tab and click
+      "Fix advance from Shopify CSV", choose the same Shopify export, confirm. Only OPEN COD orders
+      (Unfulfilled / In Transit) are changed, so delivered / RTO history and past profit stay untouched.
 
-   INSTALL: paste this whole block after PATCH 9 and before  boot();
+   INSTALL: replace the earlier PATCH 10 with this block (after PATCH 9, before  boot();)
 */
 (function(){
-const KEEP = ['paid','partially_paid','refunded','voided'];
+const num = v => { const n=Number(String(v==null?'':v).replace(/,/g,'')); return isNaN(n)?0:n; };
+const nm  = s => String(s||'').trim();
 
-/* pure function: rewrite "pending" rows so the original importer sees them as having nothing paid */
-function markPureCod(rows){
-  rows.forEach(r=>{
-    const fs = (r['Financial Status']||'').trim().toLowerCase();
-    if(!fs || KEEP.includes(fs)) return;              // continuation rows / already handled
-    r['Financial Status'] = 'partially_paid';          // importer then computes advance = Total - Outstanding
-    r['Outstanding Balance'] = String(Number(r['Total'])||Number(r['Subtotal'])||0);   // = whole order unpaid -> advance 0
-  });
-  return rows;
+/* advance for one Shopify order head-row. returns {mode:'Prepaid'|'COD', adv, kind} */
+function decide(head){
+  const fs = nm(head['Financial Status']).toLowerCase();
+  const total = num(head['Total'])||num(head['Subtotal']);
+  const raw = head['Outstanding Balance'];
+  const out = (raw!==undefined && nm(raw)!=='') ? num(raw) : null;
+  if(fs==='paid') return {mode:'Prepaid', adv:total, kind:'prepaid'};
+  if(out!==null && out>=0 && out<total) return {mode:'COD', adv:total-out, kind:'partial'};
+  if(fs==='partially_paid' && out===null) return {mode:'COD', adv:num(state.assumptions.defaultAdvance), kind:'partial'};
+  return {mode:'COD', adv:0, kind:'pure'};
 }
+function groupRows(rows){
+  const g = new Map();
+  rows.forEach(r=>{ const n=nm(r['Name']); if(!n) return; if(!g.has(n)) g.set(n,[]); g.get(n).push(r); });
+  const out = new Map();
+  g.forEach((lines,n)=>{ const head = lines.find(r=>nm(r['Financial Status'])) || lines[0]; out.set(n, decide(head)); });
+  return out;
+}
+const isOpen = o => ['unfulfilled','in transit'].includes(nm(o.status).toLowerCase());
+const setAdvance = (orderId, adv) => {
+  const lines = state.orders.filter(o=>o.orderId===orderId);
+  lines.forEach((o,i)=>{ o.advance = i===0 ? adv : 0; });
+  return lines.length;
+};
 
+/* ---------- A) new imports ---------- */
 const _imp = importShopifyOrders;
 importShopifyOrders = function(csvText){
   ensureCsvLib(()=>{
-    let text = csvText;
+    let dec=null, seen={};
     try{
       const p = Papa.parse(csvText,{header:true,skipEmptyLines:true});
-      if(p && p.data && p.data.length && ('Name' in p.data[0])){
-        markPureCod(p.data);
-        text = Papa.unparse(p.data,{columns:p.meta.fields});
+      if(p.data && p.data.length && ('Name' in p.data[0])){
+        dec = groupRows(p.data);
+        p.data.forEach(r=>{const f=nm(r['Financial Status']); if(f) seen[f]=(seen[f]||0)+1;});
       }
-    }catch(e){ text = csvText; }                       // if anything goes wrong, import exactly as before
-    _imp(text);
+    }catch(e){ dec=null; }
+    const before = new Set(state.orders.map(o=>o.orderId));
+    _imp(csvText);
+    if(!dec) return;
+    let pure=0, partial=0;
+    dec.forEach((d,name)=>{
+      if(before.has(name) || d.mode!=='COD') return;           // skip old orders and prepaid
+      if(!state.orders.some(o=>o.orderId===name)) return;
+      setAdvance(name, d.adv);
+      d.kind==='pure' ? pure++ : partial++;
+    });
+    renderAll();
+    toast(`Pure COD: ${pure} (₹0 advance) · Partial COD: ${partial} · Shopify status seen: ${Object.entries(seen).map(([k,v])=>k+' ×'+v).join(', ')||'none'}`);
+    try{ console.log('Patch10 import', {pure,partial,seen}); }catch(e){}
   });
+};
+
+/* ---------- B) fix orders already in the tracker ---------- */
+function fixFromCsv(text){
+  ensureCsvLib(()=>{
+    const p = Papa.parse(text,{header:true,skipEmptyLines:true});
+    if(!p.data.length || !('Name' in p.data[0])){ toast("This doesn't look like a Shopify orders export"); return; }
+    const dec = groupRows(p.data), changes=[];
+    dec.forEach((d,name)=>{
+      if(d.mode!=='COD') return;
+      const lines = state.orders.filter(o=>o.orderId===name);
+      if(!lines.length || !isOpen(lines[0]) || String(lines[0].paymentMode).toLowerCase()==='prepaid') return;
+      if(Number(lines[0].advance)!==d.adv) changes.push({name,from:Number(lines[0].advance)||0,to:d.adv});
+    });
+    if(!changes.length){ toast('Nothing to fix — open COD orders already match the Shopify file'); return; }
+    const toZero = changes.filter(c=>c.to===0).length;
+    if(!confirm(`Update advance on ${changes.length} open COD orders?\n\n${toZero} will become Pure COD (₹0 advance).\n${changes.length-toZero} will use the advance Shopify shows.\n\nDelivered / RTO / Cancelled orders are not touched.`)) return;
+    changes.forEach(c=>setAdvance(c.name,c.to));
+    toast(`Advance fixed on ${changes.length} orders`); renderAll();
+  });
+}
+
+const _ra10 = renderAll;
+renderAll = function(){
+  _ra10();
+  if(activeTab!=='partial') return;
+  const head = document.querySelector('#content .section-head'); if(!head || document.getElementById('fx_btn')) return;
+  head.insertAdjacentHTML('beforeend',`<div><button class="btn ghost" id="fx_btn">Fix advance from Shopify CSV</button><input type="file" id="fx_file" accept=".csv" style="display:none"></div>`);
+  const f=document.getElementById('fx_file');
+  document.getElementById('fx_btn').addEventListener('click',()=>f.click());
+  f.addEventListener('change',()=>{ const file=f.files[0]; if(!file) return; const r=new FileReader(); r.onload=e=>fixFromCsv(e.target.result); r.readAsText(file); f.value=''; });
 };
 })();
   boot();
