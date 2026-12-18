@@ -2904,6 +2904,28 @@ renderAll = function(){
   f.addEventListener('change',()=>{ const file=f.files[0]; if(!file) return; const r=new FileReader(); r.onload=e=>fixFromCsv(e.target.result); r.readAsText(file); f.value=''; });
 };
 })();
+  /* ================= PATCH 11 — No gateway fee on Pure COD (advance = 0) =================
+   Why it showed: Patch 2 charges 1.5% + GST on the FULL value of every COD order, even when
+   nothing was paid online. A pure COD order (advance 0) has no online payment, so no gateway fee.
+
+   Now:  COD with advance above 0  -> fee stays as before (1.5% + GST on full value)
+         COD with advance 0        -> gateway fee = 0, profit goes up by that amount
+   Works on old and new orders automatically (profit is calculated live).
+
+   INSTALL: paste this block after PATCH 10 and before  boot();
+*/
+(function(){
+const _co = computeOrder;
+computeOrder = function(o){
+  const r = _co(o);
+  if(String(o.paymentMode||'').trim().toLowerCase()!=='prepaid' && !(Number(r.advance)>0) && r.gatewayFee>0){
+    const fee = r.gatewayFee;
+    r.gatewayFee = 0; r.gatewayFeeBase = 0; r.gatewayFeeGST = 0;
+    if(o.status!=='Cancelled') r.grossProfit += fee;
+  }
+  return r;
+};
+})();
   boot();
 </script>
 </body>
